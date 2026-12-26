@@ -269,7 +269,8 @@ class _ScholasticControlPanelState extends State<ScholasticControlPanel> {
             style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
         subtitle: Text(s,
             style: const TextStyle(color: Colors.blueGrey, fontSize: 12)),
-        trailing: Switch(value: val, activeThumbColor: aViolet, onChanged: (v) {}),
+        trailing:
+            Switch(value: val, activeThumbColor: aViolet, onChanged: (v) {}),
       );
 
   void _pickEncodingWindow(Map<String, dynamic> period) async {

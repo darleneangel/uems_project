@@ -1,5 +1,5 @@
 import 'dart:ui';
-import 'package:flutter/foundation.dart' show kIsWeb, compute;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'dart:async';
@@ -13,16 +13,6 @@ import '../services/navigation_helper.dart';
 import '../services/security_service.dart';
 import 'forgot_password_handler.dart';
 
-// ─────────────────────────────────────────────────────────────────────────────
-// TOP-LEVEL ISOLATE FUNCTION — must be outside the class for compute() to work
-// Runs Argon2id hashing in a separate web worker on WASM / background isolate
-// on native, completely freeing the main UI thread.
-// ─────────────────────────────────────────────────────────────────────────────
-Future<String> _computeArgon2Hash(List<String> args) async {
-  // args[0] = raw password, args[1] = user UUID salt
-  return SecurityService().hashPasswordArgon2id(args[0], args[1]);
-}
-
 class UEMSLoginPage extends StatefulWidget {
   const UEMSLoginPage({super.key});
 
@@ -35,14 +25,7 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
   String _currentView =
       'login'; // 'login', 'first_login_reset', 'welcome_uemssp'
   bool _isDarkMode = true;
-
-  // WASM OPTIMIZATION: ValueNotifier isolates loading repaints to the button only.
-  // Previously, setState(() => _isLoading = true) was repainting the entire tree
-  // including the left gradient panel — causing cascading layout recalculations.
-  final ValueNotifier<bool> _loadingNotifier = ValueNotifier(false);
-
-  bool _isEntranceAnimationComplete =
-      false; // PERFORMANCE OPTIMIZATION: Track completion state
+  bool _isLoading = false;
 
   // Login Password Obscure Trigger
   bool _isPasswordVisible = false;
@@ -56,7 +39,7 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
   final TextEditingController _idController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
 
-  // First-Time Reset Controllers
+  // First-Time Reset Controllers (NEW)
   final TextEditingController _newPasswordController = TextEditingController();
   final TextEditingController _confirmPasswordController =
       TextEditingController();
@@ -96,21 +79,13 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
         CurvedAnimation(
             parent: _welcomeController, curve: const Interval(0.0, 0.4)));
 
-    // PERFORMANCE OPTIMIZATION: Turn off animation listening tree after initial load finishes
-    _formController.forward().then((_) {
-      if (mounted) {
-        setState(() {
-          _isEntranceAnimationComplete = true;
-        });
-      }
-    });
+    _formController.forward();
   }
 
   @override
   void dispose() {
     _formController.dispose();
     _welcomeController.dispose();
-    _loadingNotifier.dispose();
     _idController.dispose();
     _passwordController.dispose();
     _newPasswordController.dispose();
@@ -118,7 +93,7 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
     super.dispose();
   }
 
-  /// 📐 Password Strength Assessment Algorithm
+  /// 📐 Password Strength Assessment Algorithm (NEW)
   Map<String, dynamic> _checkPasswordStrength(String password) {
     if (password.isEmpty) {
       return {"score": 0.0, "label": "EMPTY", "color": Colors.blueGrey};
@@ -159,44 +134,6 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
     };
   }
 
-  TextStyle _getInterStyle({
-    required double fontSize,
-    required FontWeight fontWeight,
-    required Color color,
-    double? height,
-    double? letterSpacing,
-  }) {
-    if (kIsWeb) {
-      return TextStyle(
-        fontFamily:
-            '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
-        fontSize: fontSize,
-        fontWeight: fontWeight,
-        color: color,
-        height: height,
-        letterSpacing: letterSpacing,
-      );
-    }
-    return GoogleFonts.inter(
-      fontSize: fontSize,
-      fontWeight: fontWeight,
-      color: color,
-      height: height,
-      letterSpacing: letterSpacing,
-    );
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────
-  // OPTIMIZED _handleLogin
-  // Key changes vs original:
-  //   1. Removed 150ms artificial delay on web (kIsWeb guard)
-  //   2. hashPasswordArgon2id() now runs via compute() → web worker on WASM,
-  //      background isolate on native. This was the source of the 14,592ms INP.
-  //   3. Password hash migration write is fire-and-forget (no await blocking login)
-  //   4. recordAttendanceLogin is fire-and-forget (no await before routing)
-  //   5. _loadingNotifier.value replaces setState for loading state so only the
-  //      button widget repaints instead of the entire Scaffold tree
-  // ─────────────────────────────────────────────────────────────────────────
   void _handleLogin() async {
     final security = SecurityService();
 
@@ -208,16 +145,8 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
       return;
     }
 
-    if (security.requiresOTP()) {
-      _showOTPDialog(id);
-      return;
-    }
-
-    // WASM OPTIMIZATION: ValueNotifier update — only the button repaints
-    _loadingNotifier.value = true;
-
-    // WASM OPTIMIZATION: Skip artificial delay on web — microtask flush is sufficient
-    if (!kIsWeb) await Future.delayed(const Duration(milliseconds: 150));
+    setState(() => _isLoading = true);
+    await Future.delayed(const Duration(milliseconds: 150));
 
     try {
       final service = SupabaseService();
@@ -231,6 +160,15 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
 
       if (results.isNotEmpty) {
         final userData = results.first;
+
+        // 🔒 SUSPENSION GATE: Check BEFORE any password logic runs
+        final String status = userData['account_status'] ?? 'Active';
+        if (status != 'Active') {
+          setState(() => _isLoading = false);
+          _showSuspendedDialog(status);
+          return; // Hard stop — no further processing
+        }
+
         final String storedHash = userData['password_hash'] ?? '';
         final String userUuid = userData['id'] ?? '';
 
@@ -242,45 +180,26 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
 
         if (!isAlreadyHashed(storedHash) && storedHash == pass) {
           debugPrint('⚡ Plaintext password migration match detected.');
-
-          // WASM OPTIMIZATION: Hash runs off main thread, write is fire-and-forget
-          compute(_computeArgon2Hash, [pass, userUuid]).then((hashed) {
-            service.client
-                .from('profiles')
-                .update({'password_hash': hashed})
-                .eq('id', userUuid)
-                .then((_) => debugPrint('✅ Password hash migrated.'))
-                .catchError((e) => debugPrint('⚠️ Hash migration failed: $e'));
-          });
-
+          final String newlyHashedPassword =
+              security.hashPasswordArgon2id(pass, userUuid);
+          await service.client.from('profiles').update(
+              {'password_hash': newlyHashedPassword}).eq('id', userUuid);
           isAuthenticated = true;
         } else {
-          if (storedHash.isNotEmpty) {
-            // WASM OPTIMIZATION: compute() moves Argon2 off the main thread.
-            // Previously this ran synchronously, causing the 14,592ms INP spike.
-            final String computedInputHash =
-                await compute(_computeArgon2Hash, [pass, userUuid]);
-
-            if (computedInputHash == storedHash) {
-              isAuthenticated = true;
-            } else if (storedHash.length < computedInputHash.length &&
-                computedInputHash.startsWith(storedHash)) {
-              isAuthenticated = true;
-            }
+          final String computedInputHash =
+              security.hashPasswordArgon2id(pass, userUuid);
+          if (computedInputHash == storedHash) {
+            isAuthenticated = true;
+          } else if (storedHash.length < computedInputHash.length &&
+              computedInputHash.startsWith(storedHash)) {
+            isAuthenticated = true;
           }
         }
 
         if (isAuthenticated) {
           security.resetThrottler();
 
-          final String status = userData['account_status'] ?? 'Active';
-          if (status != 'Active') {
-            _loadingNotifier.value = false;
-            _showSuspendedDialog(status);
-            return;
-          }
-
-          // 🛡️ SECURITY INTERCEPTOR: Detect if they are using their temporary credentials
+          // 🛡️ SECURITY INTERCEPTOR: Detect temporary credentials
           final String cleanFn =
               userData['fn'].toString().toLowerCase().replaceAll(' ', '');
           final String studentIdNum = userData['user_id_number'].toString();
@@ -289,8 +208,8 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
           if (pass == defaultPassword) {
             debugPrint(
                 "🚨 Security Intercept: Force temporary credentials update.");
-            _loadingNotifier.value = false;
             setState(() {
+              _isLoading = false;
               _loggedInUserData = userData;
               _currentView = 'first_login_reset';
             });
@@ -301,12 +220,9 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
           final String role =
               (_loggedInUserData!['role'] as String).toLowerCase();
 
-          // WASM OPTIMIZATION: Fire attendance log async — do not await before routing
-          service
-              .recordAttendanceLogin(_loggedInUserData!['id'], role)
-              .catchError((e) => debugPrint('⚠️ Attendance log failed: $e'));
+          await service.recordAttendanceLogin(_loggedInUserData!['id'], role);
 
-          _loadingNotifier.value = false;
+          setState(() => _isLoading = false);
           _routeToDashboard(role);
         } else {
           _processFailedAttempt(security, id);
@@ -315,7 +231,7 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
         _processFailedAttempt(security, id);
       }
     } catch (e) {
-      if (mounted) _loadingNotifier.value = false;
+      if (mounted) setState(() => _isLoading = false);
       _showError("Sync Error: Unable to reach academic core.");
     }
   }
@@ -354,16 +270,16 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
       return;
     }
 
-    _loadingNotifier.value = true;
+    setState(() => _isLoading = true);
     await Future.delayed(const Duration(milliseconds: 150));
 
     try {
       final security = SecurityService();
       final String userUuid = _loggedInUserData!['id'] ?? '';
 
-      // Hash new credential using Argon2id off the main thread
+      // Hash new credential using Argon2id
       final String newlyHashedPassword =
-          await compute(_computeArgon2Hash, [newPass, userUuid]);
+          security.hashPasswordArgon2id(newPass, userUuid);
 
       // Save to database
       await SupabaseService()
@@ -371,40 +287,48 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
           .from('profiles')
           .update({'password_hash': newlyHashedPassword}).eq('id', userUuid);
 
-      _loadingNotifier.value = false;
+      setState(() => _isLoading = false);
 
       _showSuccessBanner(
-          "Password updated successfully! Account is now activated.");
+          "Password upgraded successfully! Account is now activated.");
 
       // Proceed safely to dashboard routing
       final String role = (_loggedInUserData!['role'] as String).toLowerCase();
       _routeToDashboard(role);
     } catch (e) {
-      _loadingNotifier.value = false;
+      setState(() => _isLoading = false);
       _showError("Database Upgrade Error: $e");
     }
   }
 
   void _processFailedAttempt(SecurityService security, String idNumber) async {
-    _loadingNotifier.value = false;
+    setState(() => _isLoading = false);
     security.registerFailedAttempt();
 
     if (security.failedAttempts == 3 && !security.isThisYouVerified) {
       _showIsThisYouDialog();
     } else if (security.failedAttempts >= 6) {
-      _loadingNotifier.value = true;
-      final otpSent = await security.sendLoginOTP(idNumber);
-      _loadingNotifier.value = false;
-
-      if (otpSent) {
-        _showOTPDialog(idNumber);
-      } else {
-        _showError(
-            "Security Lockout: System verification core is currently unreachable.");
-      }
+      await _suspendAccountByIdNumber(idNumber);
     } else {
       _showError(
           "Identity Mismatch. Please check your credentials. (${security.failedAttempts}/6 attempts used)");
+    }
+  }
+
+  Future<void> _suspendAccountByIdNumber(String idNumber) async {
+    try {
+      setState(() => _isLoading = true);
+
+      await SupabaseService().client.from('profiles').update(
+          {'account_status': 'Suspended'}).ilike('user_id_number', idNumber);
+
+      setState(() => _isLoading = false);
+      SecurityService().resetThrottler();
+
+      _showSuspendedDialog('Suspended');
+    } catch (e) {
+      setState(() => _isLoading = false);
+      _showError("Security Protocol Error: Unable to enforce account lockout.");
     }
   }
 
@@ -553,14 +477,6 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
   }
 
   void _routeToDashboard(String role) {
-    // WASM OPTIMIZATION: Skip the 3-second welcome animation entirely on web.
-    // The welcome screen adds unnecessary paint cycles and timer overhead on WASM.
-    // handleLoginRedirect already handles the desktop-only role gate internally.
-    if (kIsWeb) {
-      handleLoginRedirect(context, _loggedInUserData!);
-      return;
-    }
-
     setState(() => _currentView = 'welcome_uemssp');
     _welcomeController.repeat(reverse: true);
 
@@ -599,11 +515,7 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
   @override
   Widget build(BuildContext context) {
     return AnimatedSwitcher(
-      duration: kIsWeb
-          ? Duration.zero
-          : const Duration(
-              milliseconds:
-                  600), // PERFORMANCE OPTIMIZATION: Instant view switching on web
+      duration: const Duration(milliseconds: 600),
       child: _buildCurrentView(),
     );
   }
@@ -632,90 +544,78 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
           child: Container(
             width: 1200,
             constraints: const BoxConstraints(minHeight: 600, maxHeight: 850),
-            clipBehavior: kIsWeb
-                ? Clip.none
-                : Clip
-                    .antiAlias, // PERFORMANCE OPTIMIZATION: Bypassed heavy clip paths entirely on Web
+            clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(
               color: cardColor,
               borderRadius: BorderRadius.circular(56),
-              border: kIsWeb
-                  ? Border.all(
-                      color: _isDarkMode ? Colors.white10 : Colors.black12,
-                      width: 1.5)
-                  : null,
-              boxShadow: kIsWeb
-                  ? []
-                  : [
-                      BoxShadow(
-                          color: Colors.black.withOpacity(0.5),
-                          blurRadius: 80,
-                          offset: const Offset(0, 40)),
-                    ],
+              boxShadow: [
+                BoxShadow(
+                    color: Colors.black.withOpacity(0.5),
+                    blurRadius: 80,
+                    offset: const Offset(0, 40)),
+              ],
             ),
             child: Row(
               children: [
                 // --- LEFT PANEL: THE STATIC BRANDING FRAME ---
                 Expanded(
                   flex: 5,
-                  child: RepaintBoundary(
-                    child: Container(
-                      padding: const EdgeInsets.all(60),
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [pViolet, sViolet, aViolet],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
+                  child: Container(
+                    padding: const EdgeInsets.all(60),
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [pViolet, sViolet, aViolet],
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                      ),
+                    ),
+                    child: Stack(
+                      children: [
+                        // PERFORMANCE FIX: Pause physics loop immediately when processing transaction requests
+                        _MovingBackground(
+                            isDarkMode: _isDarkMode, isPaused: _isLoading),
+                        Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            _animateEntrance(
+                                0,
+                                Container(
+                                  padding: const EdgeInsets.all(16),
+                                  decoration: BoxDecoration(
+                                      color: Colors.white.withOpacity(0.1),
+                                      borderRadius: BorderRadius.circular(24),
+                                      border:
+                                          Border.all(color: Colors.white24)),
+                                  child: const Icon(Icons.school_rounded,
+                                      color: Colors.white, size: 48),
+                                )),
+                            const Spacer(),
+                            _animateEntrance(
+                                1,
+                                Text(
+                                  "BRIGHT.\nFUTURE.\nACADEMY.",
+                                  style: GoogleFonts.inter(
+                                      fontSize: 60,
+                                      fontWeight: FontWeight.w900,
+                                      color: Colors.white,
+                                      height: 0.95,
+                                      letterSpacing: -3),
+                                )),
+                            const SizedBox(height: 32),
+                            _animateEntrance(
+                                2,
+                                Text(
+                                  "UEMSSP: The Intelligent Core for Academic Excellence at Bright Future Academy.",
+                                  style: TextStyle(
+                                      color: Colors.white.withOpacity(0.7),
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w400,
+                                      height: 1.5),
+                                )),
+                          ],
                         ),
-                      ),
-                      child: Stack(
-                        children: [
-                          _MovingBackground(
-                              isDarkMode: _isDarkMode,
-                              isPaused: _loadingNotifier.value),
-                          Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _animateEntrance(
-                                  0,
-                                  Container(
-                                    padding: const EdgeInsets.all(16),
-                                    decoration: BoxDecoration(
-                                        color: Colors.white.withOpacity(0.1),
-                                        borderRadius: BorderRadius.circular(24),
-                                        border:
-                                            Border.all(color: Colors.white24)),
-                                    child: const Icon(Icons.school_rounded,
-                                        color: Colors.white, size: 48),
-                                  )),
-                              const Spacer(),
-                              _animateEntrance(
-                                  1,
-                                  Text(
-                                    "BRIGHT.\nFUTURE.\nACADEMY.",
-                                    style: GoogleFonts.inter(
-                                        fontSize: 60,
-                                        fontWeight: FontWeight.w900,
-                                        color: Colors.white,
-                                        height: 0.95,
-                                        letterSpacing: -3),
-                                  )),
-                              const SizedBox(height: 32),
-                              _animateEntrance(
-                                  2,
-                                  Text(
-                                    "UEMSSP: The Intelligent Core for Academic Excellence at Bright Future Academy.",
-                                    style: TextStyle(
-                                        color: Colors.white.withOpacity(0.7),
-                                        fontSize: 18,
-                                        fontWeight: FontWeight.w400,
-                                        height: 1.5),
-                                  )),
-                            ],
-                          ),
-                        ],
-                      ),
+                      ],
                     ),
                   ),
                 ),
@@ -723,16 +623,14 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
                 // --- RIGHT PANEL: THE DYNAMIC FORM CONTROLLER ---
                 Expanded(
                   flex: 7,
-                  child: RepaintBoundary(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 60, vertical: 40),
-                      child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 400),
-                        child: _currentView == 'login'
-                            ? _buildLoginForm()
-                            : _buildFirstTimeResetForm(),
-                      ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 60, vertical: 40),
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 400),
+                      child: _currentView == 'login'
+                          ? _buildLoginForm()
+                          : _buildFirstTimeResetForm(),
                     ),
                   ),
                 ),
@@ -746,379 +644,254 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
 
   Widget _buildLoginForm() {
     final textColor = _isDarkMode ? Colors.white : Colors.black;
-    return StatefulBuilder(
-        key: const ValueKey('login_form_builder'),
-        builder: (context, setFormState) {
-          return SingleChildScrollView(
-            physics: const BouncingScrollPhysics(),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    _animateEntrance(
-                        0,
-                        const Icon(Icons.school_rounded,
-                            color: aViolet, size: 40)),
-                    _animateEntrance(0, _buildThemeToggle()),
-                  ],
+    return SingleChildScrollView(
+      key: const ValueKey('login_form'),
+      physics: const BouncingScrollPhysics(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              _animateEntrance(0,
+                  const Icon(Icons.school_rounded, color: aViolet, size: 40)),
+              _animateEntrance(0, _buildThemeToggle()),
+            ],
+          ),
+          const SizedBox(height: 40),
+          _animateEntrance(
+              1,
+              Text("WELCOME BACK",
+                  style: GoogleFonts.inter(
+                      fontSize: 34,
+                      fontWeight: FontWeight.w900,
+                      color: textColor,
+                      letterSpacing: -2))),
+          _animateEntrance(
+              1,
+              Text("Initialize your secure institutional session.",
+                  style: TextStyle(
+                      color: Colors.blueGrey.withOpacity(0.7),
+                      fontSize: 16,
+                      fontWeight: FontWeight.w500))),
+          const SizedBox(height: 40),
+          _animateEntrance(2, _buildLabel("Identification Number")),
+          _animateEntrance(
+              2,
+              _buildTextField(
+                  _idController, "e.g., 202350031", Icons.badge_rounded)),
+          const SizedBox(height: 24),
+          _animateEntrance(3, _buildLabel("Password")),
+          _animateEntrance(
+              3,
+              _buildTextField(
+                _passwordController,
+                "••••••••",
+                Icons.lock_rounded,
+                obscure: !_isPasswordVisible,
+                suffix: IconButton(
+                  icon: Icon(
+                      _isPasswordVisible
+                          ? Icons.visibility_rounded
+                          : Icons.visibility_off_rounded,
+                      color: aViolet,
+                      size: 20),
+                  onPressed: () =>
+                      setState(() => _isPasswordVisible = !_isPasswordVisible),
                 ),
-                const SizedBox(height: 40),
-                _animateEntrance(
-                    1,
-                    Text("WELCOME BACK",
-                        style: _getInterStyle(
-                            fontSize: 34,
-                            fontWeight: FontWeight.w900,
-                            color: textColor,
-                            letterSpacing: -2))),
-                _animateEntrance(
-                    1,
-                    Text("Initialize your secure institutional session.",
-                        style: TextStyle(
-                            color: Colors.blueGrey.withOpacity(0.7),
-                            fontSize: 16,
-                            fontWeight: FontWeight.w500))),
-                const SizedBox(height: 40),
-                _animateEntrance(2, _buildLabel("Identification Number")),
-                _animateEntrance(
-                    2,
-                    _buildTextField(
-                        _idController, "e.g., 202350031", Icons.badge_rounded,
-                        onSubmitted: (_) => _handleLogin())),
-                const SizedBox(height: 24),
-                _animateEntrance(3, _buildLabel("Password")),
-                _animateEntrance(
-                    3,
-                    _buildTextField(
-                      _passwordController,
-                      "••••••••",
-                      Icons.lock_rounded,
-                      obscure: !_isPasswordVisible,
-                      onSubmitted: (_) => _handleLogin(),
-                      suffix: IconButton(
-                        icon: Icon(
-                            _isPasswordVisible
-                                ? Icons.visibility_rounded
-                                : Icons.visibility_off_rounded,
-                            color: aViolet,
-                            size: 20),
-                        onPressed: () => setFormState(
-                            () => _isPasswordVisible = !_isPasswordVisible),
-                      ),
-                    )),
-                const SizedBox(height: 24),
-                _animateEntrance(
-                    4,
-                    Row(
-                      children: [
-                        const Spacer(),
-                        TextButton(
-                            onPressed: () =>
-                                ForgotPasswordHandler.showRecoveryFlow(
-                                    context, _isDarkMode),
-                            child: const Text("Forgot Password?",
+              )),
+          const SizedBox(height: 24),
+          _animateEntrance(
+              4,
+              Row(
+                children: [
+                  const Spacer(),
+                  TextButton(
+                      onPressed: () => ForgotPasswordHandler.showRecoveryFlow(
+                          context, _isDarkMode),
+                      child: const Text("Forgot Password?",
+                          style: TextStyle(
+                              color: aViolet,
+                              fontSize: 14,
+                              fontWeight: FontWeight.bold))),
+                ],
+              )),
+          const SizedBox(height: 40),
+          _animateEntrance(
+              5,
+              SizedBox(
+                width: double.infinity,
+                height: 65,
+                child: ElevatedButton(
+                  onPressed: _isLoading ? () {} : _handleLogin,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor:
+                        _isLoading ? aViolet.withOpacity(0.7) : aViolet,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(24)),
+                    elevation: 0,
+                  ),
+                  child: _isLoading
+                      ? const Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                    color: Colors.white, strokeWidth: 2.5)),
+                            SizedBox(width: 12),
+                            Text("SECURING SESSION...",
                                 style: TextStyle(
-                                    color: aViolet,
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.bold))),
-                      ],
-                    )),
-                const SizedBox(height: 40),
-
-                // ── LOGIN BUTTON ──────────────────────────────────────────
-                // WASM OPTIMIZATION: ValueListenableBuilder scopes repaints to
-                // this button only. Previously the entire Scaffold repainted on
-                // every _isLoading toggle, including the left gradient panel.
-                _animateEntrance(
-                    5,
-                    ValueListenableBuilder<bool>(
-                      valueListenable: _loadingNotifier,
-                      builder: (context, isLoading, _) {
-                        return SizedBox(
-                          width: double.infinity,
-                          height: 65,
-                          child: ElevatedButton(
-                            onPressed: isLoading ? null : _handleLogin,
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: isLoading
-                                  ? aViolet.withOpacity(0.7)
-                                  : aViolet,
-                              foregroundColor: Colors.white,
-                              shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(24)),
-                              elevation: 0,
-                            ),
-                            child: isLoading
-                                ? const Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      SizedBox(
-                                          width: 20,
-                                          height: 20,
-                                          child: CircularProgressIndicator(
-                                              color: Colors.white,
-                                              strokeWidth: 2.5)),
-                                      SizedBox(width: 12),
-                                      Text("SECURING SESSION...",
-                                          style: TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                              letterSpacing: 1.5,
-                                              fontSize: 14))
-                                    ],
-                                  )
-                                : Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      Text("LOG IN",
-                                          style: TextStyle(
-                                              fontFamily:
-                                                  kIsWeb ? 'System-UI' : null,
-                                              fontWeight: FontWeight.w900,
-                                              letterSpacing: 1.5,
-                                              fontSize: 14)),
-                                      const SizedBox(width: 16),
-                                      const Icon(Icons.arrow_forward_rounded,
-                                          size: 20),
-                                    ],
-                                  ),
-                          ),
-                        );
-                      },
-                    )),
-
-                const SizedBox(height: 40),
-                _animateEntrance(
-                    6,
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text("VISION",
-                            style: _getInterStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w900,
-                                color: _isDarkMode
-                                    ? Colors.white.withOpacity(0.6)
-                                    : Colors.black,
-                                letterSpacing: 1.5)),
-                        const SizedBox(height: 6),
-                        Text(
-                            "Bright Future Academy envisions becoming a center of excellence in education that nurtures knowledgeable, skilled, and values-driven individuals who contribute positively to society.",
-                            style: TextStyle(
-                                color: _isDarkMode
-                                    ? Colors.white.withOpacity(0.5)
-                                    : Colors.black.withOpacity(0.6),
-                                fontSize: 11,
-                                height: 1.4)),
-                        const SizedBox(height: 16),
-                        Text("MISSION",
-                            style: _getInterStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w900,
-                                color: _isDarkMode
-                                    ? Colors.white.withOpacity(0.6)
-                                    : Colors.black,
-                                letterSpacing: 1.5)),
-                        const SizedBox(height: 6),
-                        Text(
-                            "Bright Future Academy is committed to: Providing quality and accessible education to all learners. Developing students' academic competence, creativity, and critical thinking skills. Promoting discipline, respect, and integrity within the school community. Preparing students for higher education, employment, and responsible citizenship. Creating a safe and supportive learning environment.",
-                            style: TextStyle(
-                                color: _isDarkMode
-                                    ? Colors.white.withOpacity(0.5)
-                                    : Colors.black.withOpacity(0.6),
-                                fontSize: 11,
-                                height: 1.4)),
-                      ],
-                    )),
-              ],
-            ),
-          );
-        });
+                                    fontWeight: FontWeight.bold,
+                                    letterSpacing: 1.5,
+                                    fontSize: 14))
+                          ],
+                        )
+                      : Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text("LOG IN",
+                                style: GoogleFonts.inter(
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 1.5,
+                                    fontSize: 14)),
+                            const SizedBox(width: 16),
+                            const Icon(Icons.arrow_forward_rounded, size: 20),
+                          ],
+                        ),
+                ),
+              )),
+        ],
+      ),
+    );
   }
 
-  /// 🛡️ FIRST LOGIN RESET CREDENTIALS INTERCEPTOR VIEW
+  /// 🛡️ FIRST LOGIN RESET CREDENTIALS INTERCEPTOR VIEW (NEW)
   Widget _buildFirstTimeResetForm() {
     final textColor = _isDarkMode ? Colors.white : Colors.black;
+    final strength = _checkPasswordStrength(_newPasswordController.text);
 
-    return StatefulBuilder(
-        key: const ValueKey('reset_form_builder'),
-        builder: (context, setFormState) {
-          final strength = _checkPasswordStrength(_newPasswordController.text);
-          return SingleChildScrollView(
-              physics: const BouncingScrollPhysics(),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Icon(Icons.security_rounded,
-                          color: warning, size: 40),
-                      _buildThemeToggle(),
-                    ],
-                  ),
-                  const SizedBox(height: 32),
-                  Text("ACTIVATE YOUR PORTAL",
-                      style: _getInterStyle(
-                          fontSize: 30,
-                          fontWeight: FontWeight.w900,
-                          color: textColor,
-                          letterSpacing: -1.5)),
-                  const SizedBox(height: 4),
-                  Text(
-                      "For your security, you must replace your registrar-issued temporary password before you can proceed.",
-                      style: TextStyle(
-                          color: Colors.blueGrey.withOpacity(0.9),
-                          fontSize: 14,
-                          height: 1.4)),
-                  const SizedBox(height: 32),
-                  _buildLabel("Create New Password"),
-                  _buildTextField(
-                    _newPasswordController,
-                    "Enter strong password",
-                    Icons.vpn_key_rounded,
-                    obscure: !_isNewPasswordVisible,
-                    onChanged: (_) => setFormState(() {}),
-                    suffix: IconButton(
-                      icon: Icon(
-                          _isNewPasswordVisible
-                              ? Icons.visibility_rounded
-                              : Icons.visibility_off_rounded,
-                          color: aViolet,
-                          size: 20),
-                      onPressed: () => setFormState(
-                          () => _isNewPasswordVisible = !_isNewPasswordVisible),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
+    return SingleChildScrollView(
+      key: const ValueKey('reset_form'),
+      physics: const BouncingScrollPhysics(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Icon(Icons.security_rounded, color: warning, size: 40),
+              _buildThemeToggle(),
+            ],
+          ),
+          const SizedBox(height: 32),
+          Text("ACTIVATE YOUR PORTAL",
+              style: GoogleFonts.inter(
+                  fontSize: 30,
+                  fontWeight: FontWeight.w900,
+                  color: textColor,
+                  letterSpacing: -1.5)),
+          const SizedBox(height: 4),
+          Text(
+              "For your security, you must replace your registrar-issued temporary password before you can proceed.",
+              style: TextStyle(
+                  color: Colors.blueGrey.withOpacity(0.9),
+                  fontSize: 14,
+                  height: 1.4)),
+          const SizedBox(height: 32),
+          _buildLabel("Create New Password"),
+          _buildTextField(
+            _newPasswordController,
+            "Enter strong password",
+            Icons.vpn_key_rounded,
+            obscure: !_isNewPasswordVisible,
+            suffix: IconButton(
+              icon: Icon(
+                  _isNewPasswordVisible
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_rounded,
+                  color: aViolet,
+                  size: 20),
+              onPressed: () => setState(
+                  () => _isNewPasswordVisible = !_isNewPasswordVisible),
+            ),
+          ),
+          const SizedBox(height: 12),
 
-                  // Password Strength Bar
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text("PASSWORD COMPLEXITY:",
-                          style: TextStyle(
-                              color: Colors.blueGrey,
-                              fontSize: 10,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 0.5)),
-                      Text(
-                        strength['label'],
-                        style: TextStyle(
-                            color: strength['color'],
-                            fontSize: 11,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 0.5),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: LinearProgressIndicator(
-                      value: strength['score'],
-                      color: strength['color'],
-                      backgroundColor:
-                          _isDarkMode ? Colors.white10 : Colors.black12,
-                      minHeight: 6,
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-                  _buildLabel("Confirm New Password"),
-                  _buildTextField(
-                    _confirmPasswordController,
-                    "Re-type password to verify",
-                    Icons.lock_reset_rounded,
-                    obscure: !_isConfirmPasswordVisible,
-                    onChanged: (_) => setFormState(() {}),
-                    suffix: IconButton(
-                      icon: Icon(
-                          _isConfirmPasswordVisible
-                              ? Icons.visibility_rounded
-                              : Icons.visibility_off_rounded,
-                          color: aViolet,
-                          size: 20),
-                      onPressed: () => setFormState(() =>
-                          _isConfirmPasswordVisible =
-                              !_isConfirmPasswordVisible),
-                    ),
-                  ),
-                  const SizedBox(height: 40),
-
-                  // ── ACTIVATE BUTTON ───────────────────────────────────
-                  ValueListenableBuilder<bool>(
-                    valueListenable: _loadingNotifier,
-                    builder: (context, isLoading, _) {
-                      return SizedBox(
-                        width: double.infinity,
-                        height: 65,
-                        child: ElevatedButton.icon(
-                          onPressed: isLoading ? null : _handleFirstTimeReset,
-                          icon: const Icon(Icons.check_circle_outline_rounded,
-                              size: 20),
-                          label: Text("ACTIVATE ACCOUNT & LOG IN",
-                              style: TextStyle(
-                                  fontFamily: kIsWeb ? 'System-UI' : null,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 1.0,
-                                  fontSize: 14)),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: success,
-                            foregroundColor: Colors.black,
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(24)),
-                            elevation: 0,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-
-                  const SizedBox(height: 40),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text("VISION",
-                          style: _getInterStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w900,
-                              color: _isDarkMode
-                                  ? Colors.white.withOpacity(0.6)
-                                  : Colors.black,
-                              letterSpacing: 1.5)),
-                      const SizedBox(height: 6),
-                      Text(
-                          "Bright Future Academy envisions becoming a center of excellence in education that nurtures knowledgeable, skilled, and values-driven individuals who contribute positively to society.",
-                          style: TextStyle(
-                              color: _isDarkMode
-                                  ? Colors.white.withOpacity(0.5)
-                                  : Colors.black.withOpacity(0.6),
-                              fontSize: 11,
-                              height: 1.4)),
-                      const SizedBox(height: 16),
-                      Text("MISSION",
-                          style: _getInterStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w900,
-                              color: _isDarkMode
-                                  ? Colors.white.withOpacity(0.5)
-                                  : Colors.black,
-                              letterSpacing: 1.5)),
-                      const SizedBox(height: 6),
-                      Text(
-                          "Bright Future Academy is committed to: Providing quality and accessible education to all learners. Developing students' academic competence, creativity, and critical thinking skills. Promoting discipline, respect, and integrity within the school community. Preparing students for higher education, employment, and responsible citizenship. Creating a safe and supportive learning environment.",
-                          style: TextStyle(
-                              color: _isDarkMode
-                                  ? Colors.white.withOpacity(0.5)
-                                  : Colors.black.withOpacity(0.6),
-                              fontSize: 11,
-                              height: 1.4)),
-                    ],
-                  ),
-                ],
-              ));
-        });
+          // Password Strength Bar & Indicators
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text("PASSWORD COMPLEXITY:",
+                  style: TextStyle(
+                      color: Colors.blueGrey,
+                      fontSize: 10,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.5)),
+              Text(
+                strength['label'],
+                style: TextStyle(
+                    color: strength['color'],
+                    fontSize: 11,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 0.5),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(
+              value: strength['score'],
+              color: strength['color'],
+              backgroundColor: _isDarkMode ? Colors.white10 : Colors.black12,
+              minHeight: 6,
+            ),
+          ),
+          const SizedBox(height: 24),
+          _buildLabel("Confirm New Password"),
+          _buildTextField(
+            _confirmPasswordController,
+            "Re-type password to verify",
+            Icons.lock_reset_rounded,
+            obscure: !_isConfirmPasswordVisible,
+            suffix: IconButton(
+              icon: Icon(
+                  _isConfirmPasswordVisible
+                      ? Icons.visibility_rounded
+                      : Icons.visibility_off_rounded,
+                  color: aViolet,
+                  size: 20),
+              onPressed: () => setState(
+                  () => _isConfirmPasswordVisible = !_isConfirmPasswordVisible),
+            ),
+          ),
+          const SizedBox(height: 40),
+          SizedBox(
+            width: double.infinity,
+            height: 65,
+            child: ElevatedButton.icon(
+              onPressed: _isLoading ? () {} : _handleFirstTimeReset,
+              icon: const Icon(Icons.check_circle_outline_rounded, size: 20),
+              label: Text("ACTIVATE ACCOUNT & LOG IN",
+                  style: GoogleFonts.inter(
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 1.0,
+                      fontSize: 14)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: success,
+                foregroundColor: Colors.black,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(24)),
+                elevation: 0,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildWelcomeLoading() {
@@ -1140,14 +913,12 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
                   height: 180,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    boxShadow: kIsWeb
-                        ? []
-                        : [
-                            BoxShadow(
-                                color: aViolet.withOpacity(0.35),
-                                blurRadius: 40,
-                                spreadRadius: 2),
-                          ],
+                    boxShadow: [
+                      BoxShadow(
+                          color: aViolet.withOpacity(0.35),
+                          blurRadius: 40,
+                          spreadRadius: 2),
+                    ],
                     gradient: const RadialGradient(
                       colors: [aViolet, sViolet, pViolet],
                       stops: [0.3, 0.7, 1.0],
@@ -1208,9 +979,6 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
   }
 
   Widget _animateEntrance(int index, Widget child) {
-    if (_isEntranceAnimationComplete) {
-      return child;
-    }
     return CopyOfEntranceAnimation(
       animation: _formElementAnimations[index],
       child: child,
@@ -1250,15 +1018,8 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
     );
   }
 
-  Widget _buildTextField(
-    TextEditingController c,
-    String h,
-    IconData i, {
-    bool obscure = false,
-    Widget? suffix,
-    ValueChanged<String>? onChanged,
-    void Function(String)? onSubmitted,
-  }) {
+  Widget _buildTextField(TextEditingController c, String h, IconData i,
+      {bool obscure = false, Widget? suffix}) {
     final fieldColor = _isDarkMode
         ? Colors.white.withOpacity(0.04)
         : Colors.black.withOpacity(0.02);
@@ -1274,8 +1035,6 @@ class _UEMSLoginPageState extends State<UEMSLoginPage>
         controller: c,
         obscureText: obscure,
         cursorColor: aViolet,
-        onChanged: onChanged,
-        onSubmitted: onSubmitted,
         style: TextStyle(
             color: _isDarkMode ? Colors.white : pViolet,
             fontWeight: FontWeight.w600,
@@ -1339,15 +1098,13 @@ class _MovingBackground extends StatefulWidget {
 
 class _MovingBackgroundState extends State<_MovingBackground>
     with TickerProviderStateMixin {
-  AnimationController? _controller;
+  late AnimationController _controller;
   List<_MovingShape> _shapes = [];
   final Random _random = Random();
 
   @override
   void initState() {
     super.initState();
-    if (kIsWeb) return;
-
     _controller = AnimationController(
       duration: const Duration(seconds: 30),
       vsync: this,
@@ -1355,27 +1112,28 @@ class _MovingBackgroundState extends State<_MovingBackground>
 
     _generateShapes();
 
-    if (!widget.isPaused) {
-      _controller!.repeat();
+    // PERFORMANCE FIX: Suspend animations completely on Web to isolate thread locks
+    if (!kIsWeb && !widget.isPaused) {
+      _controller.repeat();
     }
   }
 
   @override
   void didUpdateWidget(covariant _MovingBackground oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (kIsWeb) return;
+    if (kIsWeb) return; // Web remains static to minimize layout reflow lag
     if (widget.isPaused != oldWidget.isPaused) {
       if (widget.isPaused) {
-        _controller?.stop();
+        _controller.stop();
       } else {
-        _controller?.repeat();
+        _controller.repeat();
       }
     }
   }
 
   @override
   void dispose() {
-    _controller?.dispose();
+    _controller.dispose();
     super.dispose();
   }
 
@@ -1427,6 +1185,7 @@ class _MovingBackgroundState extends State<_MovingBackground>
 
   @override
   Widget build(BuildContext context) {
+    // PERFORMANCE FIX: Deliver instantaneous static multi-layered visual framework for Flutter Web
     if (kIsWeb) {
       return Container(
         decoration: BoxDecoration(
@@ -1443,7 +1202,7 @@ class _MovingBackgroundState extends State<_MovingBackground>
 
     return RepaintBoundary(
       child: AnimatedBuilder(
-        animation: _controller!,
+        animation: _controller,
         builder: (context, child) {
           _updateShapes();
           return Stack(

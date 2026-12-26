@@ -64,6 +64,7 @@ class AccountingPanelContent extends StatelessWidget {
         return MessagingPanel(isDarkMode: isDarkMode, userData: userData);
       case 10:
         return PromissoryNotePanel(isDarkMode: isDarkMode, userData: userData);
+      
       default:
         return Center(
           child: Text(

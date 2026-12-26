@@ -42,7 +42,7 @@ class _ProgramChairDashboardViewState extends State<ProgramChairDashboardView> {
         title: Text(
           "Confirm Logout",
           style: GoogleFonts.inter(
-            color: Colors.red,
+            color: const Color.fromARGB(255, 255, 255, 255),
             fontWeight: FontWeight.bold,
           ),
         ),

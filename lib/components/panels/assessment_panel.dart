@@ -275,7 +275,10 @@ class _AssessmentPanelState extends State<AssessmentPanel> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text("TOTAL FEES",
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                  style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                      color: Color.fromARGB(255, 255, 255, 255))),
               Text("₱${_balance.toStringAsFixed(2)}",
                   style: GoogleFonts.orbitron(
                       color: text, fontWeight: FontWeight.w900, fontSize: 18)),
